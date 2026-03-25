@@ -198,16 +198,28 @@
 
       .page-wrapper {
         position: relative;
+        background: var(--bg-elevated);
+        border-radius: 4px;
+        box-shadow: var(--page-shadow);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        max-width: min(100%, 900px);
+      }
+      .page-wrapper.rendered {
         opacity: 0;
-        transform: translateY(12px);
-        animation: pageReveal 0.5s ease forwards;
+        animation: pageReveal 0.4s ease forwards;
       }
       .page-wrapper canvas {
         display: block;
         border-radius: 4px;
-        box-shadow: var(--page-shadow);
-        max-width: min(100%, 900px);
+        max-width: 100%;
         height: auto !important;
+      }
+      .page-placeholder {
+        font-size: 13px;
+        color: var(--text-muted);
+        letter-spacing: 0.04em;
       }
       .page-number {
         position: absolute;
@@ -222,7 +234,6 @@
       @keyframes pageReveal {
         to {
           opacity: 1;
-          transform: translateY(0);
         }
       }
 
@@ -376,8 +387,13 @@
       let pdfDoc = null;
       let scale = 1.2;
       const baseScale = 1.2;
+      const BUFFER = 2; // render pages this many above/below viewport
+      const renderedPages = new Set();
+      const pageWrappers = [];
+      let defaultPageWidth = 612;
+      let defaultPageHeight = 792;
+
       const viewer = document.getElementById("viewer");
-      const loading = document.getElementById("loading");
       const pageInfo = document.getElementById("pageInfo");
       const zoomLevel = document.getElementById("zoomLevel");
       const toolbar = document.getElementById("toolbar");
@@ -387,56 +403,110 @@
         zoomLevel.textContent = Math.round((scale / baseScale) * 100) + "%";
       }
 
-      function updateProgress(current, total) {
-        progressBar.style.width = Math.round((current / total) * 100) + "%";
+      // Create placeholder wrappers for all pages (instant, no rendering)
+      async function createPlaceholders() {
+        viewer.innerHTML = "";
+        pageWrappers.length = 0;
+        renderedPages.clear();
+
+        // Get first page to determine dimensions
+        const firstPage = await pdfDoc.getPage(1);
+        const vp = firstPage.getViewport({ scale: 1 });
+        defaultPageWidth = vp.width;
+        defaultPageHeight = vp.height;
+
+        for (let i = 1; i <= pdfDoc.numPages; i++) {
+          const wrapper = document.createElement("div");
+          wrapper.className = "page-wrapper";
+          wrapper.style.width = Math.round(defaultPageWidth * scale) + "px";
+          wrapper.style.height = Math.round(defaultPageHeight * scale) + "px";
+          wrapper.dataset.page = i;
+
+          const placeholder = document.createElement("div");
+          placeholder.className = "page-placeholder";
+          placeholder.textContent = "Page " + i;
+          wrapper.appendChild(placeholder);
+
+          const label = document.createElement("div");
+          label.className = "page-number";
+          label.textContent = i;
+          wrapper.appendChild(label);
+
+          viewer.appendChild(wrapper);
+          pageWrappers.push(wrapper);
+        }
       }
 
-      async function renderPage(pageNum, container) {
+      // Render a single page into its wrapper
+      async function renderPageInto(pageNum) {
+        if (renderedPages.has(pageNum)) return;
+        renderedPages.add(pageNum);
+
+        const wrapper = pageWrappers[pageNum - 1];
         const page = await pdfDoc.getPage(pageNum);
         const viewport = page.getViewport({ scale });
-        const wrapper = document.createElement("div");
-        wrapper.className = "page-wrapper";
-        wrapper.style.animationDelay = Math.min(pageNum * 0.04, 0.4) + "s";
+
         const canvas = document.createElement("canvas");
         canvas.width = viewport.width;
         canvas.height = viewport.height;
-        wrapper.appendChild(canvas);
-        const label = document.createElement("div");
-        label.className = "page-number";
-        label.textContent = pageNum;
-        wrapper.appendChild(label);
-        container.appendChild(wrapper);
-        await page.render({ canvasContext: canvas.getContext("2d"), viewport })
-          .promise;
+
+        await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+
+        // Replace placeholder content with rendered canvas
+        const placeholder = wrapper.querySelector(".page-placeholder");
+        if (placeholder) placeholder.remove();
+        wrapper.insertBefore(canvas, wrapper.firstChild);
+        wrapper.style.width = "";
+        wrapper.style.height = "";
+        wrapper.classList.add("rendered");
       }
 
-      async function renderAll() {
-        viewer.innerHTML = "";
-        progressBar.style.width = "0%";
-        for (let i = 1; i <= pdfDoc.numPages; i++) {
-          await renderPage(i, viewer);
-          updateProgress(i, pdfDoc.numPages);
+      // Check which pages are visible and render them
+      function renderVisiblePages() {
+        const viewerRect = viewer.getBoundingClientRect();
+        const top = viewerRect.top - viewerRect.height * BUFFER;
+        const bottom = viewerRect.bottom + viewerRect.height * BUFFER;
+
+        for (let i = 0; i < pageWrappers.length; i++) {
+          const rect = pageWrappers[i].getBoundingClientRect();
+          if (rect.bottom > top && rect.top < bottom) {
+            renderPageInto(i + 1);
+          }
         }
-        setTimeout(() => {
-          progressBar.style.width = "0%";
-        }, 600);
       }
 
       function updateVisiblePage() {
-        const wrappers = viewer.querySelectorAll(".page-wrapper");
         const viewerRect = viewer.getBoundingClientRect();
         const mid = viewerRect.top + viewerRect.height / 3;
         let closest = 1;
         let closestDist = Infinity;
-        wrappers.forEach((w, i) => {
+        pageWrappers.forEach((w, i) => {
           const r = w.getBoundingClientRect();
           const d = Math.abs(r.top + r.height / 2 - mid);
-          if (d < closestDist) {
-            closestDist = d;
-            closest = i + 1;
-          }
+          if (d < closestDist) { closestDist = d; closest = i + 1; }
         });
         pageInfo.textContent = closest + " / " + pdfDoc.numPages;
+      }
+
+      let scrollTimeout;
+      function onScroll() {
+        updateVisiblePage();
+        clearTimeout(scrollTimeout);
+        scrollTimeout = setTimeout(renderVisiblePages, 100);
+      }
+
+      async function handleZoom() {
+        // Remember scroll position as a ratio
+        const scrollRatio = viewer.scrollTop / (viewer.scrollHeight - viewer.clientHeight || 1);
+
+        renderedPages.clear();
+        await createPlaceholders();
+
+        // Restore scroll position
+        viewer.scrollTop = scrollRatio * (viewer.scrollHeight - viewer.clientHeight);
+
+        renderVisiblePages();
+        updateVisiblePage();
       }
 
       async function init() {
@@ -446,37 +516,28 @@
             "The Handbook for Evidence-Based Practice in Communication Disorders";
           document.getElementById("subtitle").textContent =
             "Christine Dollaghan \u00b7 Brookes Publishing, 2007 \u00b7 " +
-            pdfDoc.numPages +
-            " pages";
+            pdfDoc.numPages + " pages";
           updateZoomLabel();
           toolbar.classList.remove("hidden");
-          await renderAll();
-          viewer.addEventListener("scroll", updateVisiblePage);
+
+          await createPlaceholders();
+          renderVisiblePages();
+
+          viewer.addEventListener("scroll", onScroll, { passive: true });
           updateVisiblePage();
         } catch (err) {
           viewer.innerHTML =
             '<div class="error-state"><div class="icon">\ud83d\udcc4</div><div class="msg">Could not load the PDF.<br>' +
-            err.message +
-            "</div></div>";
+            err.message + "</div></div>";
           console.error(err);
         }
       }
 
       document.getElementById("zoomIn").addEventListener("click", async () => {
-        if (scale < 3) {
-          scale += 0.2;
-          updateZoomLabel();
-          await renderAll();
-          updateVisiblePage();
-        }
+        if (scale < 3) { scale += 0.2; updateZoomLabel(); await handleZoom(); }
       });
       document.getElementById("zoomOut").addEventListener("click", async () => {
-        if (scale > 0.4) {
-          scale -= 0.2;
-          updateZoomLabel();
-          await renderAll();
-          updateVisiblePage();
-        }
+        if (scale > 0.4) { scale -= 0.2; updateZoomLabel(); await handleZoom(); }
       });
 
       init();
